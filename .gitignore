@@ -1,0 +1,30 @@
+# Data (large, auto-downloads via torchvision)
+data/
+
+# Model checkpoints (large binary files)
+checkpoints/
+
+# Python
+__pycache__/
+*.py[cod]
+*.pth
+*.egg-info/
+.eggs/
+
+# Test cache
+.pytest_cache/
+
+# Jupyter
+.ipynb_checkpoints/
+notebooks/
+
+# Partial ablation state (intermediate, not final results)
+results/ablation_*_partial.json
+
+# Environment
+.env
+*.env
+
+# OS
+.DS_Store
+Thumbs.db
