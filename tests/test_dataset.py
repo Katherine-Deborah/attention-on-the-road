@@ -4,11 +4,37 @@ Dataset loading tests.
 These tests download GTSRB on first run (~100 MB).
 Run: pytest tests/test_dataset.py -v
 """
+from pathlib import Path
+
 import pytest
 import torch
 from torch.utils.data import DataLoader
 
-from src.dataset import get_datasets, get_dataloaders, get_transforms
+from src.dataset import (
+    SignSafeRandAugment,
+    get_datasets,
+    get_dataloaders,
+    get_transforms,
+)
+
+
+class TestSignSafeRandAugment:
+    def test_destructive_ops_removed(self):
+        aug = SignSafeRandAugment(num_ops=2, magnitude=9)
+        space = aug._augmentation_space(31, (224, 224))
+        assert not {"Solarize", "Posterize", "Equalize"} & set(space)
+        # No flip ops either (chiral classes), and geometry ops survive
+        assert not any("Flip" in op for op in space)
+        assert "Rotate" in space and "Brightness" in space
+
+    def test_applies_cleanly(self):
+        from PIL import Image
+        import numpy as np
+        img = Image.fromarray(np.random.randint(0, 255, (224, 224, 3), dtype=np.uint8))
+        aug = SignSafeRandAugment(num_ops=2, magnitude=9)
+        for _ in range(20):  # cycle through random ops
+            out = aug(img)
+        assert out.size == (224, 224)
 
 
 class TestTransforms:
@@ -32,10 +58,12 @@ class TestTransforms:
         """Normalized output should not be in [0,1] for all values."""
         from PIL import Image
         import numpy as np
-        img = Image.fromarray(np.ones((224, 224, 3), dtype=np.uint8) * 128)
+        # Pure white: raw value 1.0 maps to (1-mean)/std > 2 for every channel,
+        # so it must land outside [0,1] iff normalization ran. (A gray-128
+        # image doesn't work here -- it lands back inside [0,1] by coincidence.)
+        img = Image.fromarray(np.ones((224, 224, 3), dtype=np.uint8) * 255)
         t = get_transforms(image_size=224, augment=False)
         out = t(img)
-        # After ImageNet normalization, values will differ from raw [0,1]
         assert not (out.min() >= 0 and out.max() <= 1)
 
 
@@ -77,6 +105,20 @@ class TestGTSRBDatasets:
         val_frac = len(val_ds) / total
         # Should be close to 0.1
         assert 0.08 < val_frac < 0.12, f"Unexpected val fraction: {val_frac:.3f}"
+
+    def test_no_track_leakage(self, datasets):
+        """No physical-sign track should have frames in both train and val."""
+        train_ds, val_ds, _ = datasets
+
+        def track_ids(subset):
+            base = subset.dataset
+            return {
+                f"{base._samples[i][1]}_{Path(base._samples[i][0]).stem.split('_')[0]}"
+                for i in subset.indices
+            }
+
+        overlap = track_ids(train_ds) & track_ids(val_ds)
+        assert len(overlap) == 0, f"Found {len(overlap)} tracks leaking across train/val"
 
 
 class TestDataLoaders:

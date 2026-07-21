@@ -19,6 +19,9 @@ class ViTConfig:
     num_heads: int = 8          # attention heads (embed_dim must be divisible)
     mlp_dim: int = 512          # hidden dim inside the feed-forward MLP
     dropout: float = 0.1
+    drop_path_rate: float = 0.1  # stochastic depth; per-block rate scales 0→this
+    use_conv_stem: bool = False  # ConvStemEmbedding instead of plain patch proj
+                                 # (patch_size=16 only; keep False for ablations)
 
     # ── Dataset ───────────────────────────────────────────────────────
     # GTSRB has 43 classes; change to 47 if using LISA
@@ -33,6 +36,11 @@ class ViTConfig:
     warmup_epochs: int = 5
     label_smoothing: float = 0.1
     num_workers: int = 0   # 0 is safest on Windows; increase if on Linux/Mac
+
+    # ── SAM (Sharpness-Aware Minimization) ────────────────────────────
+    # Two forward+backward passes per batch — expect ~2x epoch time.
+    use_sam: bool = False
+    sam_rho: float = 0.05       # radius of the perturbation neighborhood
 
     # ── Checkpointing ─────────────────────────────────────────────────
     checkpoint_dir: str = "checkpoints"

@@ -24,6 +24,10 @@ results/ablation_*_partial.json
 # Environment
 .env
 *.env
+.venv/
+
+# Verbose training logs (tqdm progress noise, not results)
+results/*.log
 
 # OS
 .DS_Store

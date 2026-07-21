@@ -37,7 +37,10 @@ def evaluate(
     model.eval()
     all_preds, all_labels, all_probs = [], [], []
 
-    # Measure inference time
+    # Measure throughput over the full dataloader loop -- this includes image
+    # decode/resize/normalize (done in the Dataset/DataLoader workers), so it
+    # is dataloader throughput, not model-only inference latency. For a clean,
+    # GPU-synced, batch-1 latency figure use benchmark_latency() below.
     total_images = 0
     t0 = time.time()
 
@@ -99,6 +102,59 @@ def evaluate(
     print(f"  results -> {results_path}")
 
     return results
+
+
+def benchmark_latency(
+    model: nn.Module,
+    device: torch.device,
+    input_size: tuple = (3, 224, 224),
+    batch_size: int = 1,
+    num_warmup: int = 10,
+    num_iters: int = 100,
+) -> Dict:
+    """
+    Model-only inference latency benchmark.
+
+    Unlike evaluate()'s FPS figure, this excludes data loading entirely (runs
+    on a random on-device dummy tensor), synchronizes CUDA around each timed
+    call, and discards warmup iterations -- so it measures the model, not the
+    dataloader.
+
+    Returns a dict with batch_size, mean/p50/p95 latency in ms, and fps
+    (throughput implied by mean batch-1 latency).
+    """
+    def _sync():
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+        elif device.type == "mps":
+            torch.mps.synchronize()
+
+    model.eval()
+    dummy = torch.randn(batch_size, *input_size, device=device)
+
+    with torch.no_grad():
+        for _ in range(num_warmup):
+            _ = model(dummy)
+        _sync()
+
+        latencies = []
+        for _ in range(num_iters):
+            _sync()
+            t0 = time.perf_counter()
+            _ = model(dummy)
+            _sync()
+            latencies.append(time.perf_counter() - t0)
+
+    latencies_ms = np.array(latencies) * 1000
+    mean_ms = float(latencies_ms.mean())
+
+    return {
+        "batch_size": batch_size,
+        "mean_latency_ms": mean_ms,
+        "p50_latency_ms": float(np.percentile(latencies_ms, 50)),
+        "p95_latency_ms": float(np.percentile(latencies_ms, 95)),
+        "fps": float(1000.0 / mean_ms * batch_size),
+    }
 
 
 def _plot_confusion_matrix(cm, class_names, save_path):

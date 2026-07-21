@@ -34,11 +34,11 @@ from src.vit import build_vit; \
 from src.baseline import build_resnet_baseline; \
 from src.dataset import get_dataloaders; \
 from src.evaluate import evaluate, plot_training_curves; \
-device = torch.device('cuda' if torch.cuda.is_available() else 'cpu'); \
+device = torch.device('cuda' if torch.cuda.is_available() else 'mps' if torch.backends.mps.is_available() else 'cpu'); \
 _, _, test_loader = get_dataloaders(); \
 cfg = ViTConfig(); \
 model = build_vit(cfg).to(device); \
-ckpt = torch.load('checkpoints/vit_best.pth', map_location=device); \
+ckpt = torch.load('checkpoints/vit_best.pth', map_location=device, weights_only=False); \
 model.load_state_dict(ckpt['model_state']); \
 print('=== ViT ==='); evaluate(model, test_loader, device, prefix='vit'); \
 plot_training_curves()"

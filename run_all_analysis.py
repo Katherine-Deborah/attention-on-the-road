@@ -7,21 +7,28 @@ Run all post-training analysis in sequence:
   5. Ablation: patch size
   6. Ablation: depth
 """
+import json
 import torch
 from pathlib import Path
 from src.config import ViTConfig, ResNetConfig
 from src.vit import build_vit
 from src.baseline import build_resnet_baseline
 from src.dataset import get_datasets, get_dataloaders
-from src.evaluate import evaluate, plot_training_curves
+from src.evaluate import evaluate, plot_training_curves, benchmark_latency
 from src.visualize import (
     plot_attention_grid,
     plot_attention_by_layer,
     plot_attention_per_head,
+    plot_attention_rollout,
     plot_pos_embed_similarity,
 )
 
-device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+if torch.cuda.is_available():
+    device = torch.device("cuda")
+elif torch.backends.mps.is_available():
+    device = torch.device("mps")
+else:
+    device = torch.device("cpu")
 print(f"Device: {device}\n")
 
 # ── 1 & 2. Evaluate both models ────────────────────────────────────────────
@@ -48,6 +55,11 @@ for model_type in ["vit", "resnet"]:
         seed=cfg.seed,
     )
     evaluate(model, test_loader, device, results_dir=cfg.results_dir, prefix=model_type)
+
+    latency = benchmark_latency(model, device, input_size=(3, cfg.image_size, cfg.image_size))
+    print(f"  latency (batch=1): {latency['mean_latency_ms']:.2f} ms  ({latency['fps']:.1f} FPS)")
+    with open(Path(cfg.results_dir) / f"{model_type}_latency.json", "w") as f:
+        json.dump(latency, f, indent=2)
     print()
 
 # ── 3. Training curves ─────────────────────────────────────────────────────
@@ -83,6 +95,7 @@ with torch.no_grad():
 plot_attention_grid(model, images, labels, preds, save_path="results/attention_maps.png")
 plot_attention_by_layer(model, images[0], save_path="results/attention_by_layer.png")
 plot_attention_per_head(model, images[0], save_path="results/attention_per_head.png")
+plot_attention_rollout(model, images, labels, preds, save_path="results/attention_rollout.png")
 plot_pos_embed_similarity(model, save_path="results/pos_embed_similarity.png")
 print()
 

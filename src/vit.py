@@ -84,6 +84,75 @@ class PatchEmbedding(nn.Module):
         return x
 
 
+class ConvStemEmbedding(nn.Module):
+    """
+    Convolutional stem alternative to PatchEmbedding.
+
+    A stack of four stride-2 Conv2d+BN+GELU blocks (224→112→56→28→14) with a
+    channel ramp 3→48→96→192→embed_dim, followed by a 1×1 projection. The
+    early convolutions inject a locality/translation-equivariance prior that
+    a plain patch projection lacks — this is the main lever for training ViTs
+    from scratch on small datasets.
+
+    Reference: Xiao et al. 2021, "Early Convolutions Help Transformers See
+    Better" (https://arxiv.org/abs/2106.14881).
+
+    Output contract matches PatchEmbedding exactly: (B, num_patches, embed_dim)
+    with num_patches = (img_size/16)². The fixed 4-stage stride-2 design means
+    only patch_size=16 is supported — use PatchEmbedding for the P=8/32
+    ablations.
+    """
+
+    def __init__(
+        self,
+        img_size: int = 224,
+        patch_size: int = 16,
+        in_channels: int = 3,
+        embed_dim: int = 256,
+    ):
+        super().__init__()
+        assert patch_size == 16, (
+            f"ConvStemEmbedding only supports patch_size=16 (4 stride-2 stages "
+            f"= 16x total reduction); got {patch_size}. Use PatchEmbedding for "
+            "other patch sizes."
+        )
+        assert img_size % patch_size == 0, (
+            f"img_size ({img_size}) must be divisible by patch_size ({patch_size})"
+        )
+        self.patch_size = patch_size
+        self.n_patches = (img_size // patch_size) ** 2
+
+        channels = [in_channels, 48, 96, 192, embed_dim]
+        layers = []
+        for c_in, c_out in zip(channels[:-1], channels[1:]):
+            layers += [
+                nn.Conv2d(c_in, c_out, kernel_size=3, stride=2, padding=1, bias=False),
+                nn.BatchNorm2d(c_out),
+                nn.GELU(),
+            ]
+        # Final 1×1 projection into token space (no BN/GELU, per Xiao et al.)
+        layers.append(nn.Conv2d(embed_dim, embed_dim, kernel_size=1))
+        self.stem = nn.Sequential(*layers)
+        # Pin the token scale. Without this, nothing constrains the stem's
+        # output norm (pre-norm transformers are scale-invariant to it), and
+        # it grows unboundedly during training until pos_embed/cls_token
+        # (norm ~0.3) drown against patch tokens (observed: norm 10 → 395),
+        # collapsing the model to a position-blind bag of features.
+        self.norm = nn.LayerNorm(embed_dim)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """
+        Args:
+            x: (B, C, H, W)
+        Returns:
+            (B, num_patches, embed_dim)
+        """
+        x = self.stem(x)                # (B, embed_dim, H/16, W/16)
+        x = x.flatten(2)                # (B, embed_dim, num_patches)
+        x = x.transpose(1, 2)           # (B, num_patches, embed_dim)
+        return self.norm(x)
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # 2. Multi-Head Self-Attention
 # ─────────────────────────────────────────────────────────────────────────────
@@ -190,7 +259,38 @@ class MLP(nn.Module):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# 4. Transformer Encoder Block
+# 4. Stochastic Depth (DropPath)
+# ─────────────────────────────────────────────────────────────────────────────
+
+class DropPath(nn.Module):
+    """
+    Stochastic depth: randomly drop an entire residual branch per sample
+    during training (Huang et al. 2016), scaling survivors by 1/keep_prob
+    so the expected output is unchanged. Identity in eval mode.
+
+    Regularizes deep residual networks by training an implicit ensemble of
+    shallower sub-networks — standard in modern ViT recipes (DeiT etc.).
+    """
+
+    def __init__(self, drop_prob: float = 0.0):
+        super().__init__()
+        self.drop_prob = drop_prob
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.drop_prob == 0.0 or not self.training:
+            return x
+        keep_prob = 1.0 - self.drop_prob
+        # One Bernoulli draw per sample, broadcast over token/channel dims
+        shape = (x.shape[0],) + (1,) * (x.ndim - 1)
+        mask = x.new_empty(shape).bernoulli_(keep_prob)
+        return x * mask / keep_prob
+
+    def extra_repr(self) -> str:
+        return f"drop_prob={self.drop_prob}"
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 5. Transformer Encoder Block
 # ─────────────────────────────────────────────────────────────────────────────
 
 class TransformerBlock(nn.Module):
@@ -211,21 +311,23 @@ class TransformerBlock(nn.Module):
         num_heads: int = 8,
         mlp_dim: int = 512,
         dropout: float = 0.1,
+        drop_path: float = 0.0,
     ):
         super().__init__()
         self.norm1 = nn.LayerNorm(embed_dim)
         self.attn = MultiHeadSelfAttention(embed_dim, num_heads, dropout)
         self.norm2 = nn.LayerNorm(embed_dim)
         self.mlp = MLP(embed_dim, mlp_dim, dropout)
+        self.drop_path = DropPath(drop_path)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = x + self.attn(self.norm1(x))   # attention residual
-        x = x + self.mlp(self.norm2(x))    # MLP residual
+        x = x + self.drop_path(self.attn(self.norm1(x)))   # attention residual
+        x = x + self.drop_path(self.mlp(self.norm2(x)))    # MLP residual
         return x
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# 5. Vision Transformer
+# 6. Vision Transformer
 # ─────────────────────────────────────────────────────────────────────────────
 
 class VisionTransformer(nn.Module):
@@ -243,6 +345,10 @@ class VisionTransformer(nn.Module):
     num_heads   : attention heads per block
     mlp_dim     : hidden size inside each MLP block
     dropout     : applied to attention weights, MLP activations, and patch embeddings
+    drop_path_rate : max stochastic-depth rate; per-block rates scale
+                     linearly from 0 (first block) to this value (last block)
+    use_conv_stem  : replace the plain patch projection with ConvStemEmbedding
+                     (requires patch_size=16)
     """
 
     def __init__(
@@ -256,9 +362,12 @@ class VisionTransformer(nn.Module):
         num_heads: int = 8,
         mlp_dim: int = 512,
         dropout: float = 0.1,
+        drop_path_rate: float = 0.0,
+        use_conv_stem: bool = False,
     ):
         super().__init__()
-        self.patch_embed = PatchEmbedding(img_size, patch_size, in_channels, embed_dim)
+        embed_cls = ConvStemEmbedding if use_conv_stem else PatchEmbedding
+        self.patch_embed = embed_cls(img_size, patch_size, in_channels, embed_dim)
         num_patches = self.patch_embed.n_patches
 
         # [CLS] token: a learnable vector prepended to the patch sequence.
@@ -273,9 +382,12 @@ class VisionTransformer(nn.Module):
         )
         self.pos_drop = nn.Dropout(dropout)
 
+        # Linearly scale per-block stochastic-depth rate from 0 to
+        # drop_path_rate across depth (standard DeiT/timm recipe).
+        dpr = [d.item() for d in torch.linspace(0, drop_path_rate, depth)]
         self.blocks = nn.ModuleList([
-            TransformerBlock(embed_dim, num_heads, mlp_dim, dropout)
-            for _ in range(depth)
+            TransformerBlock(embed_dim, num_heads, mlp_dim, dropout, drop_path=dpr[i])
+            for i in range(depth)
         ])
 
         self.norm = nn.LayerNorm(embed_dim)
@@ -370,4 +482,6 @@ def build_vit(cfg) -> VisionTransformer:
         num_heads=cfg.num_heads,
         mlp_dim=cfg.mlp_dim,
         dropout=cfg.dropout,
+        drop_path_rate=getattr(cfg, "drop_path_rate", 0.0),
+        use_conv_stem=getattr(cfg, "use_conv_stem", False),
     )

@@ -23,6 +23,7 @@ from tqdm import tqdm
 from src.config import ResNetConfig, ViTConfig
 from src.baseline import build_resnet_baseline
 from src.dataset import get_dataloaders
+from src.sam import SAM, disable_running_stats, enable_running_stats
 from src.vit import build_vit
 
 
@@ -68,17 +69,50 @@ def run_epoch(model, loader, criterion, optimizer, device, training: bool):
             loss = criterion(logits, labels)
 
             if training:
-                optimizer.zero_grad()
-                loss.backward()
-                # Gradient clipping prevents exploding gradients in attention layers
-                nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-                optimizer.step()
+                if isinstance(optimizer, SAM):
+                    # SAM: two forward+backward passes per batch.
+                    # Pass 1 (loss above) finds the ascent direction; no grad
+                    # clipping here — first_step normalizes the gradient anyway.
+                    optimizer.zero_grad()
+                    loss.backward()
+                    optimizer.first_step(zero_grad=True)
+                    # Pass 2: gradient at the perturbed (worst-case) weights.
+                    # BN running stats must not update here — they'd absorb
+                    # activation statistics of the perturbed weights.
+                    disable_running_stats(model)
+                    criterion(model(images), labels).backward()
+                    nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+                    optimizer.second_step(zero_grad=True)
+                    enable_running_stats(model)
+                else:
+                    optimizer.zero_grad()
+                    loss.backward()
+                    # Gradient clipping prevents exploding gradients in attention layers
+                    nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+                    optimizer.step()
 
             total_loss += loss.item() * images.size(0)
             correct += (logits.argmax(1) == labels).sum().item()
             total += images.size(0)
 
     return total_loss / total, correct / total
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Checkpoint helper
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _make_checkpoint(epoch, model, optimizer, val_acc, best_val_acc, history, cfg):
+    """Build the checkpoint dict used by both _latest.pth and _best.pth saves."""
+    return {
+        "epoch": epoch,
+        "model_state": model.state_dict(),
+        "optimizer_state": optimizer.state_dict(),
+        "val_acc": val_acc,            # this epoch's val_acc
+        "best_val_acc": best_val_acc,  # true running best through this epoch
+        "history": history,            # accumulated history so far
+        "cfg": cfg,
+    }
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -103,7 +137,12 @@ def train(model_type: str = "vit", cfg=None, resume: bool = False, run_name: str
         run_name = model_type
 
     torch.manual_seed(cfg.seed)
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if torch.cuda.is_available():
+        device = torch.device("cuda")
+    elif torch.backends.mps.is_available():
+        device = torch.device("mps")
+    else:
+        device = torch.device("cpu")
     print(f"[train] device={device}  model={model_type}  run={run_name}  epochs={cfg.epochs}")
 
     # ── Data ──────────────────────────────────────────────────────────
@@ -126,13 +165,27 @@ def train(model_type: str = "vit", cfg=None, resume: bool = False, run_name: str
     print(f"[train] parameters: {n_params:,}")
 
     # ── Optimizer & scheduler ─────────────────────────────────────────
-    optimizer = AdamW(
-        model.parameters(),
-        lr=cfg.lr,
-        weight_decay=cfg.weight_decay,
-    )
+    if getattr(cfg, "use_sam", False):
+        # SAM wraps AdamW; two fwd+bwd passes per batch => ~2x epoch time
+        optimizer = SAM(
+            model.parameters(),
+            AdamW,
+            rho=cfg.sam_rho,
+            lr=cfg.lr,
+            weight_decay=cfg.weight_decay,
+        )
+        print(f"[train] SAM enabled (rho={cfg.sam_rho}) — expect ~2x epoch time")
+    else:
+        optimizer = AdamW(
+            model.parameters(),
+            lr=cfg.lr,
+            weight_decay=cfg.weight_decay,
+        )
     scheduler = build_scheduler(optimizer, cfg.warmup_epochs, cfg.epochs)
     criterion = nn.CrossEntropyLoss(label_smoothing=cfg.label_smoothing)
+    # Unsmoothed criterion for val loss only, so val_loss is directly
+    # comparable across runs/configs regardless of label_smoothing.
+    val_criterion = nn.CrossEntropyLoss()
 
     # ── Checkpoint & results dirs ─────────────────────────────────────
     ckpt_dir = Path(cfg.checkpoint_dir)
@@ -153,12 +206,17 @@ def train(model_type: str = "vit", cfg=None, resume: bool = False, run_name: str
         if ckpt_path.exists():
             ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
             model.load_state_dict(ckpt["model_state"])
-            best_val_acc = ckpt["val_acc"]
+            optimizer.load_state_dict(ckpt["optimizer_state"])
+            best_val_acc = ckpt["best_val_acc"]
+            history = ckpt.get("history", history)
             start_epoch = ckpt["epoch"] + 1
             # Fast-forward scheduler to the correct step
             for _ in range(ckpt["epoch"]):
                 scheduler.step()
-            print(f"[train] resumed from epoch {ckpt['epoch']} (val_acc={best_val_acc:.4f})")
+            print(
+                f"[train] resumed from epoch {ckpt['epoch']} "
+                f"(val_acc={ckpt['val_acc']:.4f}, best_val_acc={best_val_acc:.4f})"
+            )
         else:
             print(f"[train] no checkpoint found at {ckpt_path}, starting fresh")
 
@@ -170,7 +228,7 @@ def train(model_type: str = "vit", cfg=None, resume: bool = False, run_name: str
             model, train_loader, criterion, optimizer, device, training=True
         )
         val_loss, val_acc = run_epoch(
-            model, val_loader, criterion, optimizer, device, training=False
+            model, val_loader, val_criterion, optimizer, device, training=False
         )
         scheduler.step()
         current_lr = scheduler.get_last_lr()[0]
@@ -189,20 +247,21 @@ def train(model_type: str = "vit", cfg=None, resume: bool = False, run_name: str
             f"lr={current_lr:.2e} | {elapsed:.1f}s"
         )
 
+        is_new_best = val_acc > best_val_acc
+        if is_new_best:
+            best_val_acc = val_acc
+
         # Always save latest checkpoint (enables reliable resume)
         torch.save(
-            {"epoch": epoch, "model_state": model.state_dict(),
-             "val_acc": val_acc, "cfg": cfg},
+            _make_checkpoint(epoch, model, optimizer, val_acc, best_val_acc, history, cfg),
             ckpt_dir / f"{run_name}_latest.pth",
         )
 
         # Save best checkpoint separately
-        if val_acc > best_val_acc:
-            best_val_acc = val_acc
+        if is_new_best:
             ckpt_path = ckpt_dir / f"{run_name}_best.pth"
             torch.save(
-                {"epoch": epoch, "model_state": model.state_dict(),
-                 "val_acc": val_acc, "cfg": cfg},
+                _make_checkpoint(epoch, model, optimizer, val_acc, best_val_acc, history, cfg),
                 ckpt_path,
             )
             print(f"  ** new best val_acc={val_acc:.4f} -> saved {ckpt_path}")
@@ -227,7 +286,15 @@ if __name__ == "__main__":
     parser.add_argument("--epochs", type=int, default=None)
     parser.add_argument("--batch_size", type=int, default=None)
     parser.add_argument("--lr", type=float, default=None)
+    parser.add_argument("--num_workers", type=int, default=None)
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--run_name", type=str, default=None,
+                        help="checkpoint/history file prefix (defaults to --model)")
+    # ViT-only improvements (roadmap §5)
+    parser.add_argument("--conv_stem", action="store_true",
+                        help="use ConvStemEmbedding instead of plain patch projection")
+    parser.add_argument("--sam", action="store_true",
+                        help="wrap AdamW in SAM (~2x epoch time)")
     args = parser.parse_args()
 
     cfg = ViTConfig() if args.model == "vit" else ResNetConfig()
@@ -237,5 +304,11 @@ if __name__ == "__main__":
         cfg.batch_size = args.batch_size
     if args.lr is not None:
         cfg.lr = args.lr
+    if args.num_workers is not None:
+        cfg.num_workers = args.num_workers
+    if args.conv_stem:
+        cfg.use_conv_stem = True
+    if args.sam:
+        cfg.use_sam = True
 
-    train(model_type=args.model, cfg=cfg, resume=args.resume)
+    train(model_type=args.model, cfg=cfg, resume=args.resume, run_name=args.run_name)

@@ -70,6 +70,56 @@ def get_cls_attention(model, image: torch.Tensor, layer_idx: int = -1) -> np.nda
     return attn_np
 
 
+def attention_rollout(model, image: torch.Tensor) -> np.ndarray:
+    """
+    Attention rollout (Abnar & Zuidema, 2020): compose per-layer CLS attention
+    across the whole network, accounting for the residual stream that raw
+    single-layer attention ignores.
+
+    At each block, attention is mixed 50/50 with identity (the residual
+    connection lets information skip the attention op) and row-renormalized,
+    then composed across blocks via matrix multiplication from the first
+    block to the last:
+
+        A_hat_l = 0.5 * mean_heads(A_l) + 0.5 * I
+        A_hat_l = A_hat_l / A_hat_l.sum(dim=-1, keepdim=True)
+        rollout = A_hat_L @ ... @ A_hat_2 @ A_hat_1
+
+    Args:
+        model: trained VisionTransformer
+        image: (3, H, W) normalised tensor (no batch dim)
+
+    Returns:
+        attention map upsampled to (H, W), values in [0, 1]
+    """
+    model.eval()
+    device = next(model.parameters()).device
+    with torch.no_grad():
+        _ = model(image.unsqueeze(0).to(device))
+
+    attn_list = model.get_attention_maps()   # list[depth] of (1, heads, N, N)
+    n = attn_list[0].shape[-1]
+    identity = torch.eye(n, device=attn_list[0].device)
+
+    rollout = torch.eye(n, device=attn_list[0].device)
+    for attn in attn_list:                    # first block -> last block
+        attn_avg = attn.mean(dim=1)[0]        # (N, N) avg over heads
+        attn_avg = 0.5 * attn_avg + 0.5 * identity
+        attn_avg = attn_avg / attn_avg.sum(dim=-1, keepdim=True)
+        rollout = attn_avg @ rollout
+
+    cls_attn = rollout[0, 1:]                 # composed CLS -> patches
+    h = w = int(cls_attn.shape[0] ** 0.5)
+    cls_attn = cls_attn.reshape(h, w).unsqueeze(0).unsqueeze(0)
+
+    img_h, img_w = image.shape[-2], image.shape[-1]
+    attn_up = F.interpolate(cls_attn, size=(img_h, img_w), mode="bilinear",
+                            align_corners=False)
+    attn_np = attn_up.squeeze().cpu().numpy()
+    attn_np = (attn_np - attn_np.min()) / (attn_np.max() - attn_np.min() + 1e-8)
+    return attn_np
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # 1. Attention overlay grid
 # ─────────────────────────────────────────────────────────────────────────────
@@ -280,6 +330,62 @@ def plot_pos_embed_similarity(
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# 5. Attention rollout grid
+# ─────────────────────────────────────────────────────────────────────────────
+
+def plot_attention_rollout(
+    model,
+    images: List[torch.Tensor],
+    labels: List[int],
+    preds: List[int],
+    class_names: Optional[List[str]] = None,
+    save_path: str = "results/attention_rollout.png",
+):
+    """
+    Same layout as plot_attention_grid, but using attention rollout (composed
+    across all layers) instead of a single layer's raw CLS attention.
+    """
+    n = len(images)
+    fig, axes = plt.subplots(n, 3, figsize=(12, 4 * n))
+    if n == 1:
+        axes = [axes]
+
+    fig.suptitle(
+        "ViT Attention Rollout (composed across all layers)",
+        fontsize=14, fontweight="bold", y=1.01,
+    )
+
+    for i, (img, label, pred) in enumerate(zip(images, labels, preds)):
+        display = _to_display(img)
+        attn = attention_rollout(model, img)
+
+        true_name = class_names[label] if class_names else str(label)
+        pred_name = class_names[pred] if class_names else str(pred)
+        correct = "OK" if label == pred else "X"
+        title = f"{correct} True: {true_name} | Pred: {pred_name}"
+
+        axes[i][0].imshow(display)
+        axes[i][0].set_title("Original" if i == 0 else "", fontsize=9)
+        axes[i][0].axis("off")
+
+        axes[i][1].imshow(attn, cmap="inferno")
+        axes[i][1].set_title("Rollout" if i == 0 else "", fontsize=9)
+        axes[i][1].axis("off")
+
+        axes[i][2].imshow(display)
+        axes[i][2].imshow(attn, cmap="inferno", alpha=0.55)
+        axes[i][2].set_title("Overlay" if i == 0 else "", fontsize=9)
+        axes[i][2].set_xlabel(title, fontsize=8)
+        axes[i][2].axis("off")
+
+    plt.tight_layout()
+    Path(save_path).parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(save_path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    print(f"Attention rollout grid -> {save_path}")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # CLI entry point
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -295,10 +401,15 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     cfg = ViTConfig()
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if torch.cuda.is_available():
+        device = torch.device("cuda")
+    elif torch.backends.mps.is_available():
+        device = torch.device("mps")
+    else:
+        device = torch.device("cpu")
 
     model = build_vit(cfg).to(device)
-    ckpt = torch.load(args.checkpoint, map_location=device)
+    ckpt = torch.load(args.checkpoint, map_location=device, weights_only=False)
     model.load_state_dict(ckpt["model_state"])
     print(f"Loaded checkpoint (val_acc={ckpt['val_acc']:.4f})")
 
@@ -323,5 +434,7 @@ if __name__ == "__main__":
                             save_path="results/attention_by_layer.png")
     plot_attention_per_head(model, images[0],
                             save_path="results/attention_per_head.png")
+    plot_attention_rollout(model, images, labels, preds,
+                           save_path="results/attention_rollout.png")
     plot_pos_embed_similarity(model,
                               save_path="results/pos_embed_similarity.png")
